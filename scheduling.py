@@ -178,6 +178,6 @@ def pick_runner_ups(blocks: list[Block], best: Block, total: int) -> list[Block]
 
 def ranked_options(blocks: list[Block], total: int) -> list[Block]:
     """Winner first, then the backups in order. Reschedule walks down this list."""
-    if not blocks:
-        return []
+    if not blocks or len(blocks[0].people) < min(2, total):
+        return []  # one person free on their own isn't a group time
     return [blocks[0], *pick_runner_ups(blocks, blocks[0], total)]

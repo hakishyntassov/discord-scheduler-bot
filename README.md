@@ -13,6 +13,8 @@ A Discord bot that helps you and your friends coordinate schedules and organize 
 - **Peek**: Once you've answered you can privately preview the current best time
 - **Runner-ups**: One backup per day, the longest stretch that day
 - **Reschedule**: If the winning day falls through, the creator can move to the next runner-up (and the Discord event moves with it)
+- **Results at the bottom**: When everyone's in, results post as a new message so they don't get buried, and the original post links to them
+- **See responses**: After the reveal, anyone in the event can privately see what everyone picked, day by day
 - **Automatic overlap detection**: The bot finds the best time slots that work for everyone
 - **Real-time status tracking**: See who has joined and submitted their availability
 

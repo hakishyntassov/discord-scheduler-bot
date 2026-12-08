@@ -3,7 +3,7 @@ from discord.ext import commands
 from config import TOKEN
 from views.views import rsvpView
 from views.schedule_views import (
-    PickTimesButton, PeekButton, LockInButton, AddEventButton, RescheduleButton,
+    PickTimesButton, PeekButton, LockInButton, AddEventButton, RescheduleButton, SeeResponsesButton,
     build_open_embed, open_view,
 )
 from time_parse import parse_time, parse_dur, parse_day
@@ -29,7 +29,9 @@ async def setup_hook():
     await init_db()
     logger.info("Database initialized")
     # lets the schedule buttons keep working after the bot restarts
-    bot.add_dynamic_items(PickTimesButton, PeekButton, LockInButton, AddEventButton, RescheduleButton)
+    bot.add_dynamic_items(
+        PickTimesButton, PeekButton, LockInButton, AddEventButton, RescheduleButton, SeeResponsesButton
+    )
     await bot.tree.sync()
 
 bot.setup_hook = setup_hook
