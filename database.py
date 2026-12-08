@@ -95,6 +95,7 @@ async def init_db():
         ALTER TABLE events ADD COLUMN IF NOT EXISTS final_end        TIMESTAMPTZ;
         ALTER TABLE events ADD COLUMN IF NOT EXISTS discord_event_id BIGINT;
         ALTER TABLE events ADD COLUMN IF NOT EXISTS choice           INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE events ADD COLUMN IF NOT EXISTS results_message_id BIGINT;
 
         CREATE TABLE IF NOT EXISTS event_participants (
             event_id  BIGINT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
@@ -724,3 +725,12 @@ async def advance_choice(event_id: int, expected_choice: int, final_start, final
             event_id, expected_choice, final_start, final_end
         )
         return changed is not None
+
+
+async def set_results_message(event_id: int, message_id: int):
+    """Remembers which message has the latest results, so reschedules know what to retire."""
+    async with get_connection() as conn:
+        await conn.execute(
+            "UPDATE events SET results_message_id = $2 WHERE id = $1",
+            event_id, message_id
+        )

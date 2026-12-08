@@ -6,8 +6,11 @@ Public message buttons (survive bot restarts via DynamicItem):
     Peek           -> private preview of the current best time (only after you've answered)
     Lock it in     -> creator ends it early and reveals the results
 
-When everyone has saved, the message flips to the reveal automatically.
-The reveal has Add event and Reschedule (creator moves to the next backup day).
+When everyone has saved, the results get posted as a NEW message at the bottom
+of the channel, and the original post turns into a short "results are below" note.
+The results have Add event, Reschedule (creator moves to the next backup day, which
+posts fresh results at the bottom again) and See responses (everyone's picks, only
+unlocked after the reveal).
 """
 import logging
 
@@ -16,6 +19,7 @@ import discord
 from database import (
     get_event, get_participants, get_responders, get_user_picks, get_all_picks,
     save_user_picks, close_event, claim_discord_event, set_discord_event_id, advance_choice,
+    set_results_message,
 )
 from scheduling import (
     rank_blocks, ranked_options, day_summary, event_dates, hour_label, time_label, day_label, tz_abbrev,
@@ -56,9 +60,13 @@ def _dates(event):
     return event_dates(event["start_timep"], event["end_timep"])
 
 
-def _partial_message(client: discord.Client, event):
+def _partial_message(client: discord.Client, event, message_id: int | None = None):
     channel = client.get_partial_messageable(event["channel_id"])
-    return channel.get_partial_message(event["message_id"])
+    return channel.get_partial_message(message_id or event["message_id"])
+
+
+def _jump_url(event, message_id: int) -> str:
+    return f"https://discord.com/channels/{event['guild_id']}/{event['channel_id']}/{message_id}"
 
 
 def _can_manage(interaction: discord.Interaction, event) -> bool:
@@ -102,6 +110,30 @@ def build_open_embed(event, participants: list[int], responders: list[int]) -> d
         inline=False,
     )
     embed.add_field(name="⏳ Waiting on", value=_mentions(waiting, empty="nobody!"), inline=False)
+    return embed
+
+
+def build_closed_embed(event, participants: list[int], responders: list[int], results_url: str) -> discord.Embed:
+    """What the original /schedule post turns into once results are posted below."""
+    dates = _dates(event)
+    embed = discord.Embed(
+        title=f"Event: **{event['title']}**",
+        description=f"✅ All done! The results are posted below.\n**[Jump to the results]({results_url})**",
+        color=discord.Color.light_grey(),
+    )
+    embed.add_field(
+        name="**Schedule Period**",
+        value=(
+            f">>> {day_label(dates[0])} to {day_label(dates[-1])}\n"
+            f"{time_label(event['day_start_hour'])} to {time_label(event['day_end_hour'])} ({tz_abbrev()})"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name=f"☑️ Responded ({len(responders)}/{len(participants)})",
+        value=_mentions(responders),
+        inline=False,
+    )
     return embed
 
 
@@ -174,6 +206,91 @@ def build_final_embed(event, participants: list[int], rows) -> tuple[discord.Emb
     return embed, options
 
 
+def _hour_ranges(hours: list[int]) -> str:
+    """[18, 19, 20, 23] -> '6pm-9pm, 11pm-12am'"""
+    out, start, prev = [], None, None
+    for h in sorted(hours):
+        if start is None:
+            start = prev = h
+        elif h == prev + 1:
+            prev = h
+        else:
+            out.append(f"{time_label(start)}-{time_label(prev + 1)}")
+            start = prev = h
+    if start is not None:
+        out.append(f"{time_label(start)}-{time_label(prev + 1)}")
+    return ", ".join(out)
+
+
+def _fit(lines: list[str], limit: int = FIELD_LIMIT) -> str:
+    out, used = [], 0
+    for i, line in enumerate(lines):
+        if used + len(line) + 1 > limit - 20:
+            out.append(f"+{len(lines) - i} more")
+            break
+        out.append(line)
+        used += len(line) + 1
+    return "\n".join(out)
+
+
+DAYS_PER_PAGE = 7
+PAGE_CHAR_BUDGET = 5000  # Discord caps an embed at 6000
+
+
+def build_response_pages(event, participants: list[int], responders: list[int], rows) -> list[discord.Embed]:
+    """Everyone's picks, one field per day, split into pages that fit Discord's embed limits."""
+    by_user_day: dict = {}
+    for user_id, slot_date, hour, preferred in rows:
+        by_user_day.setdefault((user_id, slot_date), []).append((hour, preferred))
+
+    responded = [u for u in participants if u in set(responders)]
+    no_answer = [u for u in participants if u not in set(responders)]
+
+    fields = []
+    for d in _dates(event):
+        lines, busy = [], []
+        for uid in responded:
+            picks = by_user_day.get((uid, d))
+            if not picks:
+                busy.append(uid)
+                continue
+            line = f"<@{uid}> {_hour_ranges([h for h, _ in picks])}"
+            stars = [h for h, p in picks if p]
+            if stars:
+                line += f" · ⭐ {_hour_ranges(stars)}"
+            lines.append(line)
+        if not lines:
+            lines.append("nobody free")
+        elif busy:
+            lines.append(f"busy: {_mentions(busy, limit=400)}")
+        fields.append((f"**{day_label(d)}**", _fit(lines)))
+
+    header = f"Here's what everyone picked for **{event['title']}**. Only you can see this."
+    if no_answer:
+        header += f"\nDidn't answer: {_mentions(no_answer, limit=600)}"
+
+    pages, current, used = [], [], 0
+    for name, value in fields:
+        size = len(name) + len(value)
+        if current and (len(current) >= DAYS_PER_PAGE or used + size > PAGE_CHAR_BUDGET - len(header)):
+            pages.append(current)
+            current, used = [], 0
+        current.append((name, value))
+        used += size
+    if current:
+        pages.append(current)
+
+    embeds = []
+    for i, page in enumerate(pages):
+        embed = discord.Embed(title="📋 Everyone's responses", description=header, color=discord.Color.blurple())
+        for name, value in page:
+            embed.add_field(name=name, value=value, inline=False)
+        if len(pages) > 1:
+            embed.set_footer(text=f"Page {i + 1} of {len(pages)}")
+        embeds.append(embed)
+    return embeds
+
+
 # ---------------------------------------------------------------------------
 # public message flow
 # ---------------------------------------------------------------------------
@@ -186,8 +303,12 @@ def open_view(event_id: int) -> discord.ui.View:
     return view
 
 
-def final_view(event_id: int, added: bool = False, backups_left: bool = False) -> discord.ui.View:
+def final_view(event_id: int, added: bool = False, backups_left: bool = False,
+               has_result: bool = True) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
+    if not has_result:
+        view.add_item(SeeResponsesButton(event_id))
+        return view
     if added:
         view.add_item(discord.ui.Button(
             label="Event added", emoji="📅", style=discord.ButtonStyle.secondary,
@@ -202,13 +323,58 @@ def final_view(event_id: int, added: bool = False, backups_left: bool = False) -
             label="No backups left", emoji="🔁", style=discord.ButtonStyle.secondary,
             disabled=True, custom_id=f"sched:nobackups:{event_id}",
         ))
+    view.add_item(SeeResponsesButton(event_id))
     return view
 
 
 def final_view_for(event, options) -> discord.ui.View:
     added = event["discord_event_id"] is not None
     backups_left = (event["choice"] or 0) < len(options) - 1
-    return final_view(event["id"], added=added, backups_left=backups_left)
+    return final_view(event["id"], added=added, backups_left=backups_left, has_result=bool(options))
+
+
+async def post_results(client: discord.Client, event_id: int, content: str) -> int | None:
+    """
+    Posts the current results as a new message at the bottom of the channel,
+    retires the previous results message (if there was one) and points the
+    original /schedule post at the new one. Returns the new message id.
+    """
+    event = await get_event(event_id)
+    participants = await get_participants(event_id)
+    responders = await get_responders(event_id)
+    rows = await get_all_picks(event_id)
+    embed, options = build_final_embed(event, participants, rows)
+
+    channel = client.get_partial_messageable(event["channel_id"])
+    try:
+        new_message = await channel.send(content=content, embed=embed, view=final_view_for(event, options))
+    except discord.HTTPException:
+        logger.warning("couldn't post results for event %s", event_id, exc_info=True)
+        return None
+    await set_results_message(event_id, new_message.id)
+    url = _jump_url(event, new_message.id)
+
+    # an older results message (from before a reschedule) gets swapped for a pointer
+    old_id = event["results_message_id"]
+    if old_id and old_id != event["message_id"]:
+        try:
+            await _partial_message(client, event, old_id).edit(
+                content=f"> 🔁 This got rescheduled. **[See the latest results]({url})**",
+                embed=None, view=None,
+            )
+        except discord.HTTPException:
+            logger.warning("couldn't retire old results for event %s", event_id, exc_info=True)
+
+    # the original post becomes a short "results are below" note with no buttons
+    try:
+        await _partial_message(client, event).edit(
+            content=f"> {_mentions(participants)} thanks for picking your times :)",
+            embed=build_closed_embed(event, participants, responders, url),
+            view=None,
+        )
+    except discord.HTTPException:
+        logger.warning("couldn't close original post for event %s", event_id, exc_info=True)
+    return new_message.id
 
 
 async def refresh_open_message(client: discord.Client, event_id: int):
@@ -222,7 +388,7 @@ async def refresh_open_message(client: discord.Client, event_id: int):
 
 
 async def finalize(client: discord.Client, event_id: int) -> bool:
-    """Reveal results on the public message. Returns False if it was already finalized."""
+    """Reveal results as a new message. Returns False if it was already finalized."""
     event = await get_event(event_id)
     participants = await get_participants(event_id)
     rows = await get_all_picks(event_id)
@@ -232,18 +398,10 @@ async def finalize(client: discord.Client, event_id: int) -> bool:
     if not await close_event(event_id, best.start_dt if best else None, best.end_dt if best else None):
         return False
 
-    event = await get_event(event_id)
-    embed, options = build_final_embed(event, participants, rows)
-    message = _partial_message(client, event)
-    try:
-        await message.edit(
-            content=f"> {_mentions(participants)} results are in :)",
-            embed=embed,
-            view=final_view_for(event, options) if options else None,
-        )
-        await message.reply(f"> Results are in for **{event['title']}**! {_mentions(participants)}")
-    except discord.HTTPException:
-        logger.warning("couldn't post results for event %s", event_id, exc_info=True)
+    await post_results(
+        client, event_id,
+        content=f"> {_mentions(participants)} results are in for **{event['title']}** :)",
+    )
     logger.info("Finalized schedule event %s", event_id)
     return True
 
@@ -477,18 +635,83 @@ class RescheduleConfirmView(discord.ui.View):
                 logger.warning("couldn't move scheduled event for %s", self.event_id, exc_info=True)
                 note = "> Rescheduled! I couldn't move the old event in the events tab, so you may need to update it by hand."
 
-        embed, options = build_final_embed(event, participants, rows)
-        message = _partial_message(interaction.client, event)
-        try:
-            await message.edit(embed=embed, view=final_view_for(event, options))
-            await message.reply(
-                f"> **{event['title']}** got rescheduled to {discord.utils.format_dt(best.start_dt, 'F')}! "
-                f"{_mentions(participants)}"
-            )
-        except discord.HTTPException:
-            logger.warning("couldn't post reschedule for %s", self.event_id, exc_info=True)
+        await post_results(
+            interaction.client, self.event_id,
+            content=(
+                f"> {_mentions(participants)} **{event['title']}** got rescheduled to "
+                f"{discord.utils.format_dt(best.start_dt, 'F')}!"
+            ),
+        )
         await interaction.edit_original_response(content=note, view=None)
         logger.info("Rescheduled event %s to option %s", self.event_id, nxt_index)
+
+
+class SeeResponsesButton(discord.ui.DynamicItem[discord.ui.Button], template=r"sched:responses:(?P<event_id>\d+)"):
+    _cooldown = CooldownManager(5.0)
+
+    def __init__(self, event_id: int):
+        super().__init__(discord.ui.Button(
+            label="See responses", emoji="📋", style=discord.ButtonStyle.secondary,
+            custom_id=f"sched:responses:{event_id}",
+        ))
+        self.event_id = event_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["event_id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        remaining = self._cooldown.check(interaction.user.id)
+        if remaining:
+            await interaction.followup.send(f"> You're clicking too fast. Try again in **{remaining:.1f}s**.", ephemeral=True)
+            return
+        event = await get_event(self.event_id)
+        if event is None or event["status"] != "final":
+            await interaction.followup.send("> Responses unlock once the results are in.", ephemeral=True)
+            return
+        participants = await get_participants(self.event_id)
+        if interaction.user.id not in participants and not _can_manage(interaction, event):
+            await interaction.followup.send("> Only people in this event can see the responses.", ephemeral=True)
+            return
+        pages = build_response_pages(
+            event, participants, await get_responders(self.event_id), await get_all_picks(self.event_id)
+        )
+        if len(pages) == 1:
+            await interaction.followup.send(embed=pages[0], ephemeral=True)
+        else:
+            view = ResponsePagesView(pages, interaction.user.id)
+            await interaction.followup.send(embed=pages[0], view=view, ephemeral=True)
+
+
+class ResponsePagesView(discord.ui.View):
+    """◀ ▶ through the response pages when there are too many days for one message."""
+
+    def __init__(self, pages: list[discord.Embed], user_id: int):
+        super().__init__(timeout=900)
+        self.pages = pages
+        self.user_id = user_id
+        self.page = 0
+        self._sync()
+
+    def _sync(self):
+        self.prev.disabled = self.page == 0
+        self.next.disabled = self.page == len(self.pages) - 1
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.user_id
+
+    @discord.ui.button(emoji="◀️", style=discord.ButtonStyle.secondary)
+    async def prev(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page = max(0, self.page - 1)
+        self._sync()
+        await interaction.response.edit_message(embed=self.pages[self.page], view=self)
+
+    @discord.ui.button(emoji="▶️", style=discord.ButtonStyle.secondary)
+    async def next(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page = min(len(self.pages) - 1, self.page + 1)
+        self._sync()
+        await interaction.response.edit_message(embed=self.pages[self.page], view=self)
 
 
 # ---------------------------------------------------------------------------
